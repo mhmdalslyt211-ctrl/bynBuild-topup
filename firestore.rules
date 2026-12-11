@@ -1,0 +1,51 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signed() { return request.auth != null; }
+    function isAdmin() {
+      return signed() && get(/databases/$(db)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    match /users/{uid} {
+      allow read: if signed() && (request.auth.uid == uid || isAdmin());
+      allow create: if signed() && request.auth.uid == uid
+        && request.resource.data.balance == 0 && request.resource.data.role == 'user';
+      allow update: if isAdmin() || (request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastOrder'])
+        && !exists(/databases/$(db)/documents/orders/$(request.resource.data.lastOrder))
+        && getAfter(/databases/$(db)/documents/orders/$(request.resource.data.lastOrder)).data.uid == uid
+        && request.resource.data.balance == resource.data.balance
+            - getAfter(/databases/$(db)/documents/orders/$(request.resource.data.lastOrder)).data.price
+        && request.resource.data.balance >= 0);
+    }
+
+    match /orders/{oid} {
+      allow read: if signed() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if signed() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.price == get(/databases/$(db)/documents/products/$(request.resource.data.productId)).data.packages[request.resource.data.pkgIndex].price
+        && getAfter(/databases/$(db)/documents/users/$(request.auth.uid)).data.lastOrder == oid
+        && getAfter(/databases/$(db)/documents/users/$(request.auth.uid)).data.balance
+            == get(/databases/$(db)/documents/users/$(request.auth.uid)).data.balance - request.resource.data.price;
+      allow update: if isAdmin();
+    }
+
+    match /deposits/{id} {
+      allow read: if signed() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if signed() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'pending' && request.resource.data.amount > 0;
+      allow update: if isAdmin();
+    }
+
+    match /ledger/{id} {
+      allow read: if signed() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isAdmin() || (signed() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.type == 'purchase' && request.resource.data.amount < 0);
+    }
+
+    match /{col}/{id} {
+      allow read: if signed() && col in ['categories', 'products', 'settings'];
+      allow write: if isAdmin() && col in ['categories', 'products', 'settings'];
+    }
+  }
+}
