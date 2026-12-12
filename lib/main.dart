@@ -61,19 +61,37 @@ List<QD> byDate(List<QD> l) => List.of(l)..sort((a, b) => ts(b.data()).compareTo
 void snack(BuildContext c, String m) =>
     ScaffoldMessenger.of(c).showSnackBar(SnackBar(content: Text(m)));
 
+bool isValidEmail(String s) {
+  final v = s.trim().toLowerCase();
+  final re = RegExp(r'^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$');
+  if (!re.hasMatch(v)) return false;
+  final domain = v.split('@').last;
+  const blockedDomains = {
+    'example.com',
+    'test.com',
+    'fake.com',
+    'topup.app',
+    'mailinator.com',
+    'tempmail.com',
+    '10minutemail.com',
+    'guerrillamail.com',
+  };
+  return !blockedDomains.contains(domain);
+}
+
 String errMsg(Object e) {
   if (e is String) return e;
   if (e is FirebaseAuthException) {
     switch (e.code) {
       case 'email-already-in-use':
-        return 'هذا الحساب مسجّل مسبقاً';
+        return 'هذا البريد مسجّل مسبقاً';
       case 'wrong-password':
       case 'invalid-credential':
       case 'user-not-found':
       case 'invalid-email':
-        return 'بيانات الدخول غير صحيحة';
+        return 'البريد الإلكتروني أو كلمة المرور غير صحيحة';
       case 'weak-password':
-        return 'كلمة المرور ضعيفة';
+        return 'كلمة المرور ضعيفة (يجب أن تكون 6 أحرف أو أكثر)';
       case 'network-request-failed':
         return 'لا يوجد اتصال بالإنترنت';
       case 'too-many-requests':
@@ -258,15 +276,106 @@ class Loading extends StatelessWidget {
       );
 }
 
+class VerifyEmailPage extends StatefulWidget {
+  final User user;
+  const VerifyEmailPage({super.key, required this.user});
+  @override
+  State<VerifyEmailPage> createState() => _VerifyEmailState();
+}
+
+class _VerifyEmailState extends State<VerifyEmailPage> {
+  bool sending = false, checking = false;
+
+  Future<void> resend() async {
+    setState(() => sending = true);
+    await guard(context, () async {
+      await widget.user.sendEmailVerification();
+      if (mounted) snack(context, 'تم إرسال رابط التحقق إلى ${widget.user.email}');
+    });
+    if (mounted) setState(() => sending = false);
+  }
+
+  Future<void> checkVerified() async {
+    setState(() => checking = true);
+    await guard(context, () async {
+      await widget.user.reload();
+      final refreshed = auth.currentUser;
+      if (refreshed != null && refreshed.emailVerified) {
+        await db.collection('users').doc(refreshed.uid).set(
+          {'emailVerified': true},
+          SetOptions(merge: true),
+        );
+        if (mounted) snack(context, 'تم تأكيد بريدك الإلكتروني بنجاح');
+      } else {
+        if (mounted) snack(context, 'لم يتم تأكيد البريد بعد، افتح بريدك واضغط على الرابط');
+      }
+    });
+    if (mounted) setState(() => checking = false);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('تأكيد البريد الإلكتروني')),
+        body: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.mark_email_unread_outlined,
+                  size: 72, color: Theme.of(context).colorScheme.primary),
+              const SizedBox(height: 16),
+              const Text(
+                'تم إرسال رابط تحقق إلى بريدك الإلكتروني الحقيقي:',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              SelectableText(widget.user.email ?? '',
+                  style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 12),
+              const Text(
+                'افتح صندوق الوارد (أو الرسائل غير المرغوب فيها Spam) واضغط على رابط التفعيل ثم اضغط "تحققت من التفعيل".',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: checking ? null : checkVerified,
+                  child: checking
+                      ? const SizedBox(
+                          height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Text('تحققت من التفعيل'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  onPressed: sending ? null : resend,
+                  child: Text(sending ? 'جاري الإرسال...' : 'إعادة إرسال رابط التحقق'),
+                ),
+              ),
+              TextButton(
+                onPressed: auth.signOut,
+                child: const Text('تسجيل الخروج'),
+              ),
+            ],
+          ),
+        ),
+      );
+}
+
 class AuthGate extends StatelessWidget {
   const AuthGate({super.key});
   @override
   Widget build(BuildContext context) => StreamBuilder<User?>(
-        stream: auth.authStateChanges(),
+        stream: auth.userChanges(),
         builder: (c, s) {
           if (s.connectionState == ConnectionState.waiting) return const Loading();
           final u = s.data;
           if (u == null) return const LoginPage();
+          if (!u.emailVerified) return VerifyEmailPage(user: u);
           return StreamBuilder<DS>(
             stream: db.collection('users').doc(u.uid).snapshots(),
             builder: (c, d) {
@@ -291,38 +400,56 @@ class _LoginState extends State<LoginPage> {
   bool reg = false, busy = false;
   final n = TextEditingController(), c = TextEditingController(), p = TextEditingController();
 
-  String email() {
-    final s = c.text.trim().replaceAll(' ', '');
-    return s.contains('@') ? s : '$s@topup.app';
-  }
+  String email() => c.text.trim().toLowerCase();
 
   Future<void> go() async {
-    if (c.text.trim().isEmpty || p.text.length < 6 || (reg && n.text.trim().isEmpty)) {
-      return snack(context, 'أكمل البيانات (كلمة المرور 6 أحرف على الأقل)');
+    final em = email();
+    final pass = p.text;
+    final name = n.text.trim();
+    if (!isValidEmail(em)) {
+      return snack(context, 'أدخل بريداً إلكترونياً حقيقياً وصحيحاً (مثال: name@gmail.com)');
+    }
+    if (pass.length < 6) {
+      return snack(context, 'كلمة المرور يجب أن تكون 6 أحرف على الأقل');
+    }
+    if (reg && name.isEmpty) {
+      return snack(context, 'أدخل الاسم الكامل');
     }
     setState(() => busy = true);
     await guard(context, () async {
       if (reg) {
-        final cr = await auth.createUserWithEmailAndPassword(email: email(), password: p.text);
+        final cr = await auth.createUserWithEmailAndPassword(email: em, password: pass);
+        await cr.user!.sendEmailVerification();
         await db.collection('users').doc(cr.user!.uid).set({
-          'name': n.text.trim(),
-          'contact': c.text.trim(),
+          'name': name,
+          'contact': em,
+          'emailVerified': false,
           'balance': 0,
           'role': 'user',
           'createdAt': FieldValue.serverTimestamp(),
         });
+        if (mounted) {
+          snack(context, 'تم إرسال رابط التحقق إلى بريدك الإلكتروني، فعّله قبل الدخول');
+        }
       } else {
-        await auth.signInWithEmailAndPassword(email: email(), password: p.text);
+        final cred = await auth.signInWithEmailAndPassword(email: em, password: pass);
+        if (!cred.user!.emailVerified) {
+          await cred.user!.sendEmailVerification();
+          if (mounted) {
+            snack(context, 'بريدك غير مؤكد بعد، أرسلنا لك رابط تحقق جديد');
+          }
+        }
       }
     });
     if (mounted) setState(() => busy = false);
   }
 
   Future<void> forgot() async {
-    if (!c.text.contains('@')) {
-      return snack(context, 'الاستعادة متاحة للبريد الإلكتروني فقط، تواصل مع الدعم إن سجلت برقم الهاتف');
+    final em = email();
+    if (!isValidEmail(em)) {
+      return snack(context, 'أدخل بريداً إلكترونياً صحيحاً لاستعادة كلمة المرور');
     }
-    final ok = await guard(context, () => auth.sendPasswordResetEmail(email: email()));
+    final ok = await guard(context, () => auth.sendPasswordResetEmail(email: em));
     if (ok && mounted) snack(context, 'تم إرسال رابط الاستعادة إلى بريدك');
   }
 
@@ -340,8 +467,8 @@ class _LoginState extends State<LoginPage> {
                     style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 16),
                 if (reg) tf(n, 'الاسم'),
-                tf(c, 'رقم الهاتف أو البريد الإلكتروني', type: TextInputType.emailAddress),
-                tf(p, 'كلمة المرور', pass: true),
+                tf(c, 'البريد الإلكتروني الحقيقي', type: TextInputType.emailAddress),
+                tf(p, 'كلمة المرور (6 أحرف فأكثر)', pass: true),
                 const SizedBox(height: 10),
                 SizedBox(
                   width: double.infinity,
@@ -350,7 +477,7 @@ class _LoginState extends State<LoginPage> {
                     child: busy
                         ? const SizedBox(
                             height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                        : Text(reg ? 'إنشاء الحساب' : 'دخول'),
+                        : Text(reg ? 'إنشاء الحساب وإرسال التفعيل' : 'دخول'),
                   ),
                 ),
                 TextButton(
@@ -760,7 +887,7 @@ class _WalletState extends State<WalletTab> {
               return const Padding(
                   padding: EdgeInsets.all(12), child: Text('لم تُضف الإدارة وسائل دفع بعد'));
             }
-            final cur0 = ms.cast<Map>().where((m) => m['name'] == method).toList();
+            final cur0 = ms.cast().where((m) => m['name'] == method).toList();
             return Column(children: [
               const SizedBox(height: 8),
               DropdownButtonFormField<String>(
@@ -1207,211 +1334,3 @@ class AdminCatalog extends StatelessWidget {
               for (final k in cl) ...[
                 ListTile(
                   title: Text('${k.data()['name']}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: Text(k.data()['active'] == true ? 'مفعّل' : 'متوقف'),
-                  trailing: const Icon(Icons.edit),
-                  onTap: () => catDialog(context, k),
-                ),
-                for (final p in prods.where((p) => p.data()['categoryId'] == k.id))
-                  Card(
-                    child: ListTile(
-                      title: Text('${p.data()['name']}'),
-                      subtitle: Text(
-                          '${((p.data()['packages'] ?? []) as List).length} باقة - ${p.data()['active'] == true ? 'مفعّل' : 'متوقف'}'),
-                      trailing: const Icon(Icons.edit),
-                      onTap: () => prodDialog(context, cl, p),
-                    ),
-                  ),
-              ],
-            ]));
-      });
-}
-
-class AdminUsers extends StatefulWidget {
-  const AdminUsers({super.key});
-  @override
-  State<AdminUsers> createState() => _AdminUsersState();
-}
-
-class _AdminUsersState extends State<AdminUsers> {
-  String q = '';
-  @override
-  Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(12), children: [
-        TextField(
-          onChanged: (v) => setState(() => q = v.trim().toLowerCase()),
-          decoration: const InputDecoration(
-              prefixIcon: Icon(Icons.search), hintText: 'بحث بالاسم أو الرقم', border: OutlineInputBorder()),
-        ),
-        Q(db.collection('users'), (l) => Column(children: [
-              for (final u in l.where((u) =>
-                  q.isEmpty ||
-                  '${u.data()['name']} ${u.data()['contact']}'.toLowerCase().contains(q)))
-                Card(
-                  child: ListTile(
-                    title: Text('${u.data()['name']}'),
-                    subtitle: Text('${u.data()['contact']}'),
-                    trailing: Text(money(u.data()['balance'] as num)),
-                    onTap: () => Navigator.push(
-                        context, MaterialPageRoute(builder: (_) => UserPage(u.id))),
-                  ),
-                ),
-            ])),
-      ]);
-}
-
-class UserPage extends StatefulWidget {
-  final String uid;
-  const UserPage(this.uid, {super.key});
-  @override
-  State<UserPage> createState() => _UserPageState();
-}
-
-class _UserPageState extends State<UserPage> {
-  final amt = TextEditingController(), reason = TextEditingController();
-
-  Future<void> adj(int sign) async {
-    final a = double.tryParse(amt.text.trim());
-    if (a == null || a <= 0 || reason.text.trim().isEmpty) {
-      return snack(context, 'أدخل المبلغ والسبب');
-    }
-    final ok = await guard(context, () => db.runTransaction((tx) async {
-          final us = await tx.get(db.collection('users').doc(widget.uid));
-          applyBalance(tx, us, sign * a, sign > 0 ? 'admin_add' : 'admin_deduct', reason.text.trim());
-        }));
-    if (ok) {
-      amt.clear();
-      reason.clear();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('حساب العميل')),
-        body: StreamBuilder<DS>(
-          stream: db.collection('users').doc(widget.uid).snapshots(),
-          builder: (c, s) {
-            if (!s.hasData || !s.data!.exists) return const Center(child: CircularProgressIndicator());
-            final u = s.data!.data()!;
-            return ListView(padding: const EdgeInsets.all(12), children: [
-              ListTile(
-                title: Text('${u['name']}'),
-                subtitle: Text('${u['contact']}'),
-                trailing: Text(money(u['balance'] as num),
-                    style: const TextStyle(fontWeight: FontWeight.bold)),
-              ),
-              tf(amt, 'المبلغ', type: const TextInputType.numberWithOptions(decimal: true)),
-              tf(reason, 'السبب'),
-              Row(children: [
-                Expanded(child: FilledButton(onPressed: () => adj(1), child: const Text('إضافة رصيد'))),
-                const SizedBox(width: 8),
-                Expanded(child: FilledButton.tonal(onPressed: () => adj(-1), child: const Text('خصم رصيد'))),
-              ]),
-              const Divider(height: 28),
-              const Text('كشف الحساب', style: TextStyle(fontWeight: FontWeight.bold)),
-              Q(db.collection('ledger').where('uid', isEqualTo: widget.uid), (l) => Column(children: [
-                    for (final e in byDate(l).take(50)) ledgerTile(e.data()),
-                  ])),
-            ]);
-          },
-        ),
-      );
-}
-
-class AdminSettings extends StatelessWidget {
-  const AdminSettings({super.key});
-  @override
-  Widget build(BuildContext context) => FutureBuilder<DS>(
-        future: db.doc('settings/app').get(),
-        builder: (c, s) {
-          if (s.hasError) return Center(child: Text(errMsg(s.error!)));
-          if (!s.hasData) return const Center(child: CircularProgressIndicator());
-          return SetForm(s.data!.data() ?? {});
-        },
-      );
-}
-
-class SetForm extends StatefulWidget {
-  final M d;
-  const SetForm(this.d, {super.key});
-  @override
-  State<SetForm> createState() => _SetFormState();
-}
-
-class _SetFormState extends State<SetForm> {
-  late final wa = TextEditingController(text: '${widget.d['whatsapp'] ?? ''}');
-  late final methods = TextEditingController(
-      text: ((widget.d['methods'] ?? []) as List).map((m) => '${m['name']}|${m['details']}').join('\n'));
-  late final banners = TextEditingController(text: ((widget.d['banners'] ?? []) as List).join('\n'));
-
-  Future<void> save() async {
-    final ok = await guard(context, () => db.doc('settings/app').set({
-          'whatsapp': wa.text.trim(),
-          'methods': [
-            for (final l in methods.text.split('\n'))
-              if (l.trim().isNotEmpty)
-                {
-                  'name': l.split('|')[0].trim(),
-                  'details': l.contains('|') ? l.substring(l.indexOf('|') + 1).trim() : '',
-                }
-          ],
-          'banners': [
-            for (final l in banners.text.split('\n'))
-              if (l.trim().isNotEmpty) l.trim()
-          ],
-        }, SetOptions(merge: true)));
-    if (ok && mounted) snack(context, 'تم الحفظ');
-  }
-
-  @override
-  Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(12), children: [
-        tf(wa, 'رقم واتساب الدعم (بالصيغة الدولية)', type: TextInputType.phone),
-        tf(methods, 'وسائل الدفع: سطر لكل وسيلة\nالاسم|بيانات الحساب', lines: 4),
-        tf(banners, 'نصوص البانرات الإعلانية: سطر لكل بانر', lines: 3),
-        const SizedBox(height: 8),
-        FilledButton(onPressed: save, child: const Text('حفظ الإعدادات')),
-      ]);
-}
-
-class AdminReports extends StatelessWidget {
-  const AdminReports({super.key});
-  @override
-  Widget build(BuildContext context) => Q(db.collection('orders'), (os) => Q(db.collection('deposits'), (ds) {
-        final now = DateTime.now();
-        Map<String, double> calc(bool Function(DateTime) f) {
-          double sales = 0, profit = 0, dep = 0, n = 0;
-          for (final o in os) {
-            final d = o.data();
-            final t = d['createdAt'];
-            if (t is! Timestamp || !f(t.toDate()) || d['status'] != 'done') continue;
-            final price = (d['price'] as num).toDouble();
-            sales += price;
-            profit += price - ((d['cost'] ?? 0) as num).toDouble();
-            n++;
-          }
-          for (final o in ds) {
-            final d = o.data();
-            final t = d['createdAt'];
-            if (t is! Timestamp || !f(t.toDate()) || d['status'] != 'approved') continue;
-            dep += (d['amount'] as num).toDouble();
-          }
-          return {'sales': sales, 'profit': profit, 'dep': dep, 'n': n};
-        }
-
-        Widget card(String title, Map<String, double> r) => Card(
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                  const Divider(),
-                  Text('إجمالي المبيعات: ${money(r['sales']!)}'),
-                  Text('صافي الأرباح: ${money(r['profit']!)}'),
-                  Text('الإيداعات المقبولة: ${money(r['dep']!)}'),
-                  Text('الطلبات المكتملة: ${r['n']!.toInt()}'),
-                ]),
-              ),
-            );
-        return ListView(padding: const EdgeInsets.all(12), children: [
-          card('اليوم', calc((d) => d.year == now.year && d.month == now.month && d.day == now.day)),
-          card('هذا الشهر', calc((d) => d.year == now.year && d.month == now.month)),
-        ]);
-      }));
-}
